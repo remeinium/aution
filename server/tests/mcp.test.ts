@@ -3,7 +3,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Throttle } from '../src/oauth.ts'
-import { NOTE_ID, fakeLlm, fakeStt, freePort, run, tempDir, testConfig, upload, waitFor, type Fake, type Running } from './helpers.ts'
+import { DAYS_SINCE_NOTE, NOTE_ID, fakeLlm, fakeStt, freePort, run, tempDir, testConfig, upload, waitFor, type Fake, type Running } from './helpers.ts'
 
 const PASSPHRASE = 'correct horse battery'
 const REDIRECT = 'https://chatgpt.test/connector/callback'
@@ -219,7 +219,7 @@ describe('the tools', () => {
     const client = await connect(MCP_TOKEN)
     expect((await call(client, 'search', { query: 'bank' })).text).toContain('3f2b1c0e')
     expect((await call(client, 'search', { query: 'zebra' })).text).toContain('No notes or wiki pages match')
-    expect((await call(client, 'recent', { days: 365 })).text).toContain('Bank call and weekly review idea')
+    expect((await call(client, 'recent', { days: DAYS_SINCE_NOTE })).text).toContain('Bank call and weekly review idea')
     const note = await call(client, 'get_note', { id: '3f2b1c0e' })
     expect(note.text).toContain('## Transcript')
     expect(note.text).toContain('Remind me to call the bank tomorrow.')

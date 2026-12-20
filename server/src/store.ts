@@ -67,6 +67,18 @@ export class Store {
     return found ? payloadBytes(found.stream) : null
   }
 
+  /**
+   * The whole recording as a Blob (for transcription), or null if there is none. A Blob holds the stream's chunks as they
+   * came, so the recording exists once in memory instead of two or three times over.
+   */
+  async audioBlob(meta: NoteMeta): Promise<Blob | null> {
+    const found = await this.audio(meta)
+    if (!found) return null
+    const parts: Uint8Array[] = []
+    for await (const chunk of found.stream) parts.push(chunk)
+    return new Blob(parts as unknown as ConstructorParameters<typeof Blob>[0], { type: meta.mime.split(';')[0] || 'audio/webm' })
+  }
+
   /** Transcribed and digested: let the backend apply its retainAudio policy. */
   releaseAudio(id: string): Promise<void> { return this.storage.releaseAudio(this.userId, id) }
 

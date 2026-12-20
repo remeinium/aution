@@ -65,8 +65,12 @@ export class Brain {
   async init(): Promise<void> {
     await this.vault.init()
     const ids = await this.store.ids()
+    // Only whether a transcript exists matters here, and a remote backend answers each question slowly: ask a few at a time.
     let withTranscript = 0
-    for (const id of ids) if (await this.store.transcript(id)) withTranscript += 1
+    for (let at = 0; at < ids.length; at += READ_AHEAD * 2) {
+      const found = await Promise.all(ids.slice(at, at + READ_AHEAD * 2).map(id => this.store.transcript(id)))
+      withTranscript += found.filter(Boolean).length
+    }
     if (process.env.REINDEX === '1') await this.reindex()
     else if (this.index.noteCount() !== withTranscript || !this.index.namesComplete()) await this.rebuildIndex()
     else await this.syncWiki()
@@ -134,7 +138,8 @@ export class Brain {
   /** Picks up wiki pages edited outside the server (git, Obsidian) and forgets deleted ones. */
   async syncWiki(): Promise<void> {
     const onDisk = await this.vault.listMarkdown('wiki')
-    for (const path of this.index.wikiPaths()) if (!onDisk.includes(path)) this.index.removeWiki(path)
+    const present = new Set(onDisk)
+    for (const path of this.index.wikiPaths()) if (!present.has(path)) this.index.removeWiki(path)
     for (const path of onDisk) {
       const [body, info] = [await this.vault.read(path), await stat(this.vault.resolve(path))]
       if (body !== null) this.index.upsertWiki(path, /^#\s+(.+)$/m.exec(body)?.[1]?.trim() ?? path.replace(/^wiki\//, ''), body, info.mtime.toISOString())

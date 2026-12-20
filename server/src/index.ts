@@ -5,7 +5,7 @@ import { displayTags, displayTitle, userNamed } from './titles.ts'
 import type { Digest, NoteEdits, NoteMeta, Transcript, TaskStatus } from './types.ts'
 import { localParts, slugify } from './util.ts'
 
-const SCHEMA_VERSION = 1
+const SCHEMA_VERSION = 2
 
 export interface NoteRow { id: string; recorded_at: string; day: string; time: string; title: string; summary: string; tags: string; source: string; duration_ms: number; device: string; vault_path: string; digested: number; suspected_silence: number }
 export interface TaskRow { id: string; note_id: string; idx: number; text: string; due: string | null; project: string | null; priority: string; quote: string; recorded_at: string; status: TaskStatus; note_title: string; day: string }
@@ -24,7 +24,7 @@ export class Index {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;')
     const version = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
     if (version !== SCHEMA_VERSION) {
-      for (const table of ['notes', 'tasks', 'task_status', 'entities', 'wiki', 'docs']) this.db.exec(`DROP TABLE IF EXISTS ${table}`)
+      for (const table of ['notes', 'tasks', 'task_status', 'entities', 'wiki', 'docs', 'doc_rows']) this.db.exec(`DROP TABLE IF EXISTS ${table}`)
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
     }
     this.db.exec(`
@@ -39,6 +39,8 @@ export class Index {
       CREATE TABLE IF NOT EXISTS wiki(path TEXT PRIMARY KEY, title TEXT, updated_at TEXT);
       CREATE TABLE IF NOT EXISTS note_names(id TEXT PRIMARY KEY, user_title TEXT NOT NULL);
       CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(kind UNINDEXED, ref UNINDEXED, title, body, tokenize = 'porter unicode61');
+      -- kind and ref are UNINDEXED in the full-text table, so finding a document by them would read every row. This maps them to its rowid instead.
+      CREATE TABLE IF NOT EXISTS doc_rows(kind TEXT NOT NULL, ref TEXT NOT NULL, doc_rowid INTEGER NOT NULL, PRIMARY KEY(kind, ref)) WITHOUT ROWID;
     `)
   }
 
@@ -47,6 +49,21 @@ export class Index {
   private all<T = Row>(sql: string, ...params: Array<string | number | null>): T[] { return this.db.prepare(sql).all(...params) as T[] }
   private get<T = Row>(sql: string, ...params: Array<string | number | null>): T | undefined { return this.db.prepare(sql).get(...params) as T | undefined }
   private run(sql: string, ...params: Array<string | number | null>) { this.db.prepare(sql).run(...params) }
+
+  /** Removes a document from search by its key, without scanning the full-text table. */
+  private dropDoc(kind: 'note' | 'wiki', ref: string) {
+    const found = this.get<{ doc_rowid: number }>('SELECT doc_rowid FROM doc_rows WHERE kind = ? AND ref = ?', kind, ref)
+    if (!found) return
+    this.run('DELETE FROM docs WHERE rowid = ?', found.doc_rowid)
+    this.run('DELETE FROM doc_rows WHERE kind = ? AND ref = ?', kind, ref)
+  }
+
+  /** Adds or replaces a document in search. */
+  private putDoc(kind: 'note' | 'wiki', ref: string, title: string, body: string) {
+    this.dropDoc(kind, ref)
+    const { lastInsertRowid } = this.db.prepare('INSERT INTO docs(kind, ref, title, body) VALUES (?,?,?,?)').run(kind, ref, title, body)
+    this.run('INSERT INTO doc_rows VALUES (?,?,?)', kind, ref, Number(lastInsertRowid))
+  }
 
   /** Entity slugs this note was indexed under before (so pages for names that changed can be refreshed). */
   entitiesOf(noteId: string): Array<{ kind: string; slug: string; name: string }> {
@@ -69,9 +86,8 @@ export class Index {
       for (const person of digest?.people ?? []) this.run('INSERT INTO entities VALUES (?,?,?,?,?)', 'person', slugify(person.name), person.name, meta.id, person.context)
       for (const project of digest?.projects ?? []) this.run('INSERT INTO entities VALUES (?,?,?,?,?)', 'project', slugify(project.name), project.name, meta.id, project.context)
       for (const task of digest?.tasks ?? []) if (task.project) this.run('INSERT INTO entities SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM entities WHERE kind = ? AND slug = ? AND note_id = ?)', 'project', slugify(task.project), task.project, meta.id, '', 'project', slugify(task.project), meta.id)
-      this.run('DELETE FROM docs WHERE kind = ? AND ref = ?', 'note', meta.id)
       const body = [digest?.summary, transcript.text, ...(digest?.ideas ?? []).map(item => item.text), ...(digest?.decisions ?? []).map(item => item.text), ...(digest?.tasks ?? []).map(item => item.text), ...(digest?.questions ?? []).map(item => item.text), tags.join(' ')].filter(Boolean).join('\n')
-      this.run('INSERT INTO docs(kind, ref, title, body) VALUES (?,?,?,?)', 'note', meta.id, title, body)
+      this.putDoc('note', meta.id, title, body)
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -81,7 +97,7 @@ export class Index {
 
   removeNote(id: string) {
     for (const sql of ['DELETE FROM notes WHERE id = ?', 'DELETE FROM note_names WHERE id = ?', 'DELETE FROM tasks WHERE note_id = ?', 'DELETE FROM entities WHERE note_id = ?']) this.run(sql, id)
-    this.run('DELETE FROM docs WHERE kind = ? AND ref = ?', 'note', id)
+    this.dropDoc('note', id)
     this.run('DELETE FROM task_status WHERE id LIKE ?', `${id}#%`)
   }
 
@@ -105,13 +121,12 @@ export class Index {
 
   upsertWiki(path: string, title: string, body: string, updatedAt: string) {
     this.run('INSERT OR REPLACE INTO wiki VALUES (?,?,?)', path, title, updatedAt)
-    this.run('DELETE FROM docs WHERE kind = ? AND ref = ?', 'wiki', path)
-    this.run('INSERT INTO docs(kind, ref, title, body) VALUES (?,?,?,?)', 'wiki', path, title, body)
+    this.putDoc('wiki', path, title, body)
   }
 
   removeWiki(path: string) {
     this.run('DELETE FROM wiki WHERE path = ?', path)
-    this.run('DELETE FROM docs WHERE kind = ? AND ref = ?', 'wiki', path)
+    this.dropDoc('wiki', path)
   }
 
   wikiPaths(): string[] { return this.all<{ path: string }>('SELECT path FROM wiki ORDER BY path').map(row => row.path) }
@@ -165,7 +180,7 @@ export class Index {
   }
 
   clear() {
-    for (const table of ['notes', 'tasks', 'entities', 'wiki', 'docs']) this.db.exec(`DELETE FROM ${table}`)
+    for (const table of ['notes', 'tasks', 'entities', 'wiki', 'docs', 'doc_rows']) this.db.exec(`DELETE FROM ${table}`)
   }
   notesForDay(day: string): NoteRow[] { return this.all<NoteRow>('SELECT * FROM notes WHERE day = ? ORDER BY recorded_at, id', day) }
 

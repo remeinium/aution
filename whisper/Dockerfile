@@ -2,7 +2,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY server.py .
+COPY chunking.py server.py ./
 # Models are downloaded on first start into /models (a volume), so a restart does not download again.
 ENV WHISPER_CACHE=/models HF_HOME=/models/hf
 VOLUME /models

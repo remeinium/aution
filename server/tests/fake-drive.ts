@@ -294,10 +294,13 @@ function splitMultipart(body: Buffer, boundary: string): Buffer[] {
 /** Tokens named after the user, so the fake knows whose Drive a request is for. `issue` can hand out a different one per call. */
 export class FakeTokens implements DriveTokenProvider {
   readonly calls: string[] = []
+  /** Whether each call asked for a fresh token (the held one had just been refused). */
+  readonly fresh: boolean[] = []
   private readonly issue: (userId: string, call: number) => string | Promise<string>
   constructor(issue: (userId: string, call: number) => string | Promise<string> = userId => `tok-${userId}-1`) { this.issue = issue }
-  async accessToken(userId: string): Promise<string> {
+  async accessToken(userId: string, options: { fresh?: boolean } = {}): Promise<string> {
     this.calls.push(userId)
+    this.fresh.push(options.fresh === true)
     return this.issue(userId, this.calls.filter(call => call === userId).length)
   }
 }

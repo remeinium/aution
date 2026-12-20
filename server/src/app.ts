@@ -73,7 +73,7 @@ export function createApp(config: Config, options: PipelineOptions = {}, authOpt
   const pairing = mode !== 'none' && config.publicUrl ? new Pairing({ devices, passphrase: mode === 'passphrase' ? config.ownerPassphrase : '', publicUrl: config.publicUrl, isActive: id => users.isActive(id) }) : null
 
   const app = express()
-  app.set('trust proxy', 1)
+  app.set('trust proxy', config.trustProxy) // per-address limits trust only this many proxies; set TRUST_PROXY=0 if nothing is in front
   app.disable('x-powered-by')
   // same-origin, not no-referrer: with no-referrer a browser sends `Origin: null` even on this site's own form posts, which the cross-site check has to refuse.
   app.use((_req, res, next) => { res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'same-origin'); next() })
@@ -207,6 +207,10 @@ export function createApp(config: Config, options: PipelineOptions = {}, authOpt
   app.get('/v1/notes', async (_req, res, next) => {
     try { res.setHeader('Cache-Control', 'no-store'); res.json({ notes: await (await tenantOf(res)).brain.namesForApp() }) } catch (error) { next(error) }
   })
+  // How far each of this person's recordings has got in being written down. Only theirs: it comes from their own pipeline.
+  app.get('/v1/progress', async (_req, res, next) => {
+    try { res.setHeader('Cache-Control', 'no-store'); res.json({ notes: (await tenantOf(res)).pipeline.progressAll() }) } catch (error) { next(error) }
+  })
   // A note's transcript for the app's transcript screen. 200 with the words; 202 while it is still being written
   // (or waiting for a retry), with the last problem; 404 when the server does not have the note.
   app.get('/v1/notes/:id/transcript', async (req, res, next) => {
@@ -222,7 +226,7 @@ export function createApp(config: Config, options: PipelineOptions = {}, authOpt
         return
       }
       const state = await store.state(id)
-      res.status(202).json({ status: state.failed ? 'failed' : 'pending', error: state.lastError ?? null })
+      res.status(202).json({ status: state.failed ? 'failed' : 'pending', error: state.lastError ?? null, progress: state.failed ? null : (await tenantOf(res)).pipeline.transcriptionProgress(id) })
     } catch (error) { next(error) }
   })
   // Whether this device's note is stored, so an app can skip re-sending a long recording whose upload went through but

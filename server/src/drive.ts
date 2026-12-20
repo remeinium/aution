@@ -100,8 +100,10 @@ export class DriveAccounts implements DriveTokenProvider {
     this.access.set(userId, { token: grant.accessToken, expiresAt: this.now() + grant.expiresIn * 1000 })
   }
 
-  async accessToken(userId: string): Promise<string> {
+  async accessToken(userId: string, options: { fresh?: boolean } = {}): Promise<string> {
     if (this.options.isActive && !this.options.isActive(userId)) throw new DriveNotConnected('This account no longer has access.')
+    // Google just refused the token we hold (revoked early, or the clock is off): handing it out again would be refused the same way.
+    if (options.fresh && !this.refreshing.has(userId)) this.access.delete(userId)
     const cached = this.access.get(userId)
     if (cached && cached.expiresAt - EARLY_MS > this.now()) return cached.token
     const running = this.refreshing.get(userId)

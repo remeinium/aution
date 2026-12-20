@@ -1,5 +1,6 @@
 import { adoptOwner } from './adopt.ts'
 import { createApp } from './app.ts'
+import { sweepUploads } from './ingest.ts'
 import { Brain } from './brain.ts'
 import { authMode, loadConfig } from './config.ts'
 import { digestNote } from './digest.ts'
@@ -52,6 +53,7 @@ async function main() {
   if (process.argv[2] === 'adopt-owner') return adopt(process.argv.slice(3))
   if (process.argv[2] === 'llm-test') return llmTest()
   const config = loadConfig()
+  await sweepUploads(config.dataDir) // half-received uploads from a crash
   const app = createApp(config)
   await app.start()
   const port = await app.listen()
@@ -68,7 +70,15 @@ async function main() {
   if (mode === 'passphrase') console.log('        legacy: approving with OWNER_PASSPHRASE. Set up Google sign-in to drop it')
   on('Google Drive per person', config.driveEnabled, 'set DRIVE_ENABLED=1 and TOKEN_ENCRYPTION_KEY')
   on('assistant over MCP (static token)', Boolean(config.mcpToken), 'set MCP_TOKEN')
-  const stop = async () => { await app.close(); process.exit(0) }
+  // A second signal while closing must not run the shutdown twice, and a close that hangs must not outlive Docker's 10 s grace.
+  let stopping = false
+  const stop = async () => {
+    if (stopping) return
+    stopping = true
+    setTimeout(() => process.exit(1), 8000).unref()
+    await app.close().catch(error => console.error(`shutdown: ${error instanceof Error ? error.message : error}`))
+    process.exit(0)
+  }
   process.on('SIGTERM', stop)
   process.on('SIGINT', stop)
 }

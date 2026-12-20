@@ -5,13 +5,13 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Config } from '../src/config.ts'
-import { CREATED_AT, DIGEST, NOTE_ID, TRANSCRIPT, fakeLlm, fakeStt, run, tempDir, testConfig, upload, waitFor, type Fake, type Running } from './helpers.ts'
+import { CREATED_AT, DIGEST, NOTE_ID, TRANSCRIPT, fakeLlm, fakeStt, run, tempDir, testConfig, upload, waitFor, type Fake, type FakeStt, type Running } from './helpers.ts'
 
 const exec = promisify(execFile)
 const NOTE_PATH = 'notes/2026/10/2026-10-30-0912-3f2b1c0e.md'
 
 let dir: Awaited<ReturnType<typeof tempDir>>
-let stt: Fake
+let stt: FakeStt
 let llm: Fake
 let server: Running | null = null
 const withProviders = (extra: Partial<Config> = {}) => testConfig(dir.dir, { stt: { provider: 'openai', baseUrl: stt.url, apiKey: 'k', model: 'whisper-test', language: 'en', maxMb: 24, prompt: '' }, llm: { baseUrl: llm.url, apiKey: 'k', model: 'llm-test', maxInputChars: 20_000 }, ...extra })
@@ -162,6 +162,85 @@ describe('when things go wrong', () => {
     await upload(server.base)
     const state = await waitFor(async () => { const s = JSON.parse(await read(`inbox/${NOTE_ID}/state.json`).catch(() => '{}')); return s.failed ? s : null }, 'giving up')
     expect(state.attempts).toBe(3)
+  })
+})
+
+describe('when the transcription service is down', () => {
+  it('keeps trying well past MAX_ATTEMPTS instead of failing the note, and finishes when it is back', async () => {
+    let down = true
+    stt.respond(() => (down ? { status: 503, body: 'restarting' } : null))
+    server = await run(withProviders({ maxAttempts: 2 }))
+    await upload(server.base)
+    await waitFor(async () => JSON.parse(await read(`inbox/${NOTE_ID}/state.json`).catch(() => '{}')).attempts >= 5, 'more attempts than MAX_ATTEMPTS')
+    const during = JSON.parse(await read(`inbox/${NOTE_ID}/state.json`))
+    expect(during.failed).toBe(false) // an outage is not the note's fault
+    expect(during.lastError).toMatch(/503/)
+    down = false
+    await settled(undefined, 'the note to finish once the service is back')
+    expect(JSON.parse(await read(`inbox/${NOTE_ID}/state.json`).catch(() => '{"attempts":0}')).attempts).toBe(0)
+  })
+
+  it('still gives up on a note the service itself rejects', async () => {
+    stt.respond(() => ({ status: 400, body: 'bad audio' }))
+    server = await run(withProviders({ maxAttempts: 2 }))
+    await upload(server.base)
+    const state = await waitFor(async () => { const s = JSON.parse(await read(`inbox/${NOTE_ID}/state.json`).catch(() => '{}')); return s.failed ? s : null }, 'giving up')
+    expect(state.attempts).toBe(1)
+  })
+})
+
+describe('how far the transcription has got', () => {
+  const api = (path: string, token = 'test-ingest-token-123') => fetch(`${server!.base}${path}`, { headers: { Authorization: `Bearer ${token}` } })
+
+  const progress = async () => (await (await api('/v1/progress')).json()) as { notes: Record<string, any> }
+
+  it('reports a fraction and an ETA for the note being transcribed, and nothing once it is done', async () => {
+    stt.setDelay(6000)
+    stt.progress.total = 1000
+    server = await run(withProviders())
+    await upload(server.base)
+    stt.progress.done = 100
+    await waitFor(async () => Object.keys((await progress()).notes).length, 'the note to be in progress')
+    await new Promise(done => setTimeout(done, 1200))
+    stt.progress.done = 400
+    const seen = await waitFor(async () => { const item = (await progress()).notes[NOTE_ID]; return item?.fraction === 0.4 ? item : null }, 'progress to be reported')
+    expect(seen).toMatchObject({ phase: 'transcribing', fraction: 0.4 })
+    const transcript = await api(`/v1/notes/${NOTE_ID}/transcript`)
+    expect(transcript.status).toBe(202)
+    expect(((await transcript.json()) as { progress: unknown }).progress).toMatchObject({ phase: 'transcribing' })
+    stt.progress.state = 'done'
+    await settled(undefined, 'the note to finish')
+    expect((await progress()).notes).toEqual({})
+  })
+
+  it('works out the time left from how fast it has really been going, and holds back until it has seen enough', async () => {
+    server = await run(withProviders({ workerEnabled: false }))
+    const working = (server.app.pipeline as unknown as { working: Map<string, unknown> }).working
+    const now = Date.now()
+    working.set('n', { startedAt: now - 30_000, reported: { state: 'running', done: 300, total: 1000 }, firstAt: now - 20_000, firstDone: 100 })
+    expect(server.app.pipeline.transcriptionProgress('n')).toMatchObject({ phase: 'transcribing', fraction: 0.3, etaSec: 70, elapsedSec: 30 }) // 200 s of audio in 20 s: 700 s left takes 70 s
+    working.set('n', { startedAt: now - 3000, reported: { state: 'running', done: 50, total: 1000 }, firstAt: now - 2000, firstDone: 10 })
+    expect(server.app.pipeline.transcriptionProgress('n')?.etaSec).toBeNull() // two seconds of movement is not enough to promise anything
+    working.set('n', { startedAt: now - 3000, reported: null, firstAt: 0, firstDone: 0 })
+    expect(server.app.pipeline.transcriptionProgress('n')).toMatchObject({ phase: 'preparing', fraction: null, etaSec: null })
+    expect(server.app.pipeline.transcriptionProgress('nobody')).toBeNull()
+  })
+})
+
+describe('notes with nothing left to do', () => {
+  it('are not reopened on every pass, and are looked at again after a retry', async () => {
+    server = await run(withProviders())
+    await upload(server.base)
+    await settled(undefined, 'the note to be digested')
+    const { store } = server.app.brain
+    const reads = vi.spyOn(store, 'state')
+    server.app.pipeline.kick()
+    await server.app.pipeline.idle()
+    await new Promise(done => setTimeout(done, 150)) // several 40 ms passes
+    expect(reads).not.toHaveBeenCalledWith(NOTE_ID)
+    expect(await server.app.pipeline.retry(NOTE_ID)).toBe(true)
+    await server.app.pipeline.idle()
+    expect(reads).toHaveBeenCalledWith(NOTE_ID)
   })
 })
 

@@ -70,6 +70,12 @@ export function limitWaitMs(said: number | null, streak: number): number {
   return Math.min(7 * 86_400_000, Math.max(5_000, said === null ? fallback : said + 1000))
 }
 
+/**
+ * A service this one depends on is down or restarting (connection refused or dropped, 502/503/504). That says nothing
+ * about the note, so the pipeline keeps trying for hours before giving up instead of the usual handful of attempts.
+ */
+export class ServiceDown extends Error {}
+
 /** The note was deleted while it was being worked on. Callers drop their work quietly. */
 export class NoteGone extends Error {}
 

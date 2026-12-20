@@ -11,6 +11,7 @@ import { isSignedIn } from '../lib/endpoint'
 import { errorMessage } from '../lib/errors'
 import { clockTime, defaultTitle, formatClock, formatDuration } from '../lib/format'
 import { useSettings, useToast } from '../lib/hooks'
+import { TranscribeBar } from '../components/TranscribeBar'
 import { fetchTranscript, type TranscriptResult } from '../lib/server'
 import type { Note } from '../lib/types'
 
@@ -24,6 +25,8 @@ export function stamp(seconds: number): string {
 
 /** While the server is still writing it down, look again this often. */
 const POLL_MS = 15_000
+/** ...and this often while the server reports progress, so the bar moves. */
+const POLL_ACTIVE_MS = 4000
 
 export function goBackToLibrary() {
   // Opened from the Library, so going back returns there (and keeps its scroll); opened from a link, go there directly.
@@ -64,11 +67,12 @@ export function TranscriptPage({ id }: { id: string }) {
 
   // Still being written down: look again until it is there.
   const pending = view.kind === 'result' && view.result.status === 'pending'
+  const moving = view.kind === 'result' && view.result.status === 'pending' && Boolean(view.result.progress)
   useEffect(() => {
     if (!pending) return
-    const timer = setInterval(() => { void load() }, POLL_MS)
+    const timer = setInterval(() => { void load() }, moving ? POLL_ACTIVE_MS : POLL_MS)
     return () => clearInterval(timer)
-  }, [pending, load])
+  }, [pending, moving, load])
 
   const heading = note ? note.title || note.remoteTitle || defaultTitle(note.createdAt) : 'Transcript'
   const seek = (seconds: number) => { if (player.current) { player.current.currentTime = seconds; void player.current.play() } }
@@ -98,7 +102,11 @@ function Body({ note, signedIn, view, onRetry, onSeek, onCopy }: { note: Note; s
   if (view.kind === 'error') return <><p className="hint warn">Could not get the transcript. {view.message}</p><Retry onRetry={onRetry} /></>
   const result = view.result
   if (result.status === 'missing') return <p className="hint">Your server does not have this note any more. It may have been deleted everywhere from another device.</p>
-  if (result.status === 'pending') return <><p className="hint">Being written down. Long recordings take a few minutes; this page checks again by itself.{result.error ? ` Last try: ${result.error}` : ''}</p><Retry onRetry={onRetry} /></>
+  if (result.status === 'pending') return <>
+    {result.progress && <TranscribeBar progress={result.progress} />}
+    <p className="hint">{result.progress ? 'Being written down now. This page keeps itself up to date.' : 'Waiting its turn to be written down. Long recordings take a while; this page checks again by itself.'}{result.error && !result.progress ? ` Last try: ${result.error}` : ''}</p>
+    <Retry onRetry={onRetry} />
+  </>
   if (result.status === 'failed') return <><p className="hint warn">Your server could not write this note down. {result.error ?? ''}</p><Retry onRetry={onRetry} /></>
   if (!result.text.trim()) return <p className="hint">No words were heard in this recording.</p>
 

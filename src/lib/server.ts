@@ -116,9 +116,43 @@ export async function fetchServerNotes(settings: Credentials, fetchImpl: Fetch =
   } catch { return null }
 }
 
+/** How far the server has got in writing one recording down. Only the person who recorded it ever receives this. */
+export interface TranscribeProgress {
+  phase: 'preparing' | 'transcribing'
+  /** 0 to 1, or null while the length is not known yet. */
+  fraction: number | null
+  /** Seconds left, or null until the server has seen enough to say. */
+  etaSec: number | null
+  elapsedSec: number
+}
+
+const num = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+
+/** Reads one progress report defensively: an older or odd server must never break the screen. */
+export function parseProgress(value: unknown): TranscribeProgress | null {
+  const item = value as Partial<Record<keyof TranscribeProgress, unknown>> | null
+  if (!item || typeof item !== 'object' || (item.phase !== 'preparing' && item.phase !== 'transcribing')) return null
+  const fraction = num(item.fraction)
+  const etaSec = num(item.etaSec)
+  return { phase: item.phase, fraction: fraction === null ? null : Math.min(1, Math.max(0, fraction)), etaSec: etaSec === null ? null : Math.max(0, etaSec), elapsedSec: Math.max(0, num(item.elapsedSec) ?? 0) }
+}
+
+/** What is being written down right now, by note id. Null when the server cannot say (an older one answers 404). */
+export async function fetchProgress(settings: Credentials, fetchImpl: Fetch = fetch): Promise<Record<string, TranscribeProgress> | null> {
+  try {
+    const response = await call(settings, '/v1/progress', {}, fetchImpl)
+    if (!response.ok) return null
+    const body = (await response.json()) as { notes?: unknown }
+    if (!body.notes || typeof body.notes !== 'object') return null
+    const out: Record<string, TranscribeProgress> = {}
+    for (const [id, value] of Object.entries(body.notes)) { const progress = parseProgress(value); if (progress) out[id] = progress }
+    return out
+  } catch { return null }
+}
+
 export type TranscriptResult =
   | { status: 'ready'; text: string; language: string | null; durationSec: number | null; suspectedSilence: boolean; segments: Array<{ start: number; end: number; text: string }> }
-  | { status: 'pending'; error: string | null }
+  | { status: 'pending'; error: string | null; progress?: TranscribeProgress | null }
   | { status: 'failed'; error: string | null }
   | { status: 'missing' }
 
@@ -127,7 +161,8 @@ export async function fetchTranscript(settings: Credentials, id: string, fetchIm
   const response = await call(settings, `/v1/notes/${encodeURIComponent(id)}/transcript`, { method: 'GET' }, fetchImpl)
   if (response.status === 404) return { status: 'missing' }
   if (response.status !== 200 && response.status !== 202) throw refused(response)
-  return (await response.json()) as TranscriptResult
+  const result = (await response.json()) as TranscriptResult
+  return result.status === 'pending' ? { ...result, progress: parseProgress((result as { progress?: unknown }).progress) } : result
 }
 
 // ---- the server's own options for this person (Settings > Storage > On your server) ----

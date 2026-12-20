@@ -165,25 +165,43 @@ export async function registerBackgroundSync(): Promise<void> {
 
 let timer: ReturnType<typeof setTimeout> | undefined
 let kicking = false
+/** Requests that arrived during the 250 ms debounce. Each keeps its own options: a forced retry of one note must not be lost to a plain kick. */
+let queued: FlushOptions[] = []
+const FALLBACK_RETRY_MS = 30_000
 
 /** The browser's uploader: starts an upload pass now (debounced) and schedules the next retry. Safe to call often. */
 function webKickUploads(options: FlushOptions = {}): void {
+  const key = JSON.stringify(options)
+  if (!queued.some(queuedOptions => JSON.stringify(queuedOptions) === key)) queued.push(options)
   clearTimeout(timer)
-  timer = setTimeout(async () => {
-    if (kicking) return webKickUploads(options)
-    kicking = true
-    try {
-      await flushUploads(options)
-      await flushEdits()
-      void registerBackgroundSync()
-    } finally {
-      kicking = false
-    }
+  timer = setTimeout(() => void runQueued(), 250)
+}
+
+async function runQueued(): Promise<void> {
+  if (kicking) { timer = setTimeout(() => void runQueued(), 250); return } // the queue stays; it runs when this pass ends
+  const batch = queued
+  queued = []
+  kicking = true
+  let failed = false
+  try {
+    for (const options of batch) await flushUploads(options)
+    await flushEdits()
+    void registerBackgroundSync()
+  } catch (error) {
+    failed = true // a storage or network error must not leave the queue without a next attempt
+    console.warn('upload pass failed', error)
+  } finally {
+    kicking = false
+  }
+  let at: number | null = null
+  try {
     const retryAt = await nextRetryAt()
     const editsWaiting = (await listNotes()).some(note => note.editPending && note.status === 'uploaded')
-    const at = retryAt ?? (editsWaiting ? Date.now() + 30_000 : null)
-    if (at !== null) timer = setTimeout(() => webKickUploads(), Math.max(1000, at - Date.now()))
-  }, 250)
+    at = retryAt ?? (editsWaiting ? Date.now() + FALLBACK_RETRY_MS : null)
+  } catch { failed = true }
+  if (failed && at === null) at = Date.now() + FALLBACK_RETRY_MS
+  if (queued.length) return // another kick arrived meanwhile; its own timer is already running and will schedule the next retry
+  if (at !== null) { clearTimeout(timer); timer = setTimeout(() => webKickUploads(), Math.max(1000, at - Date.now())) }
 }
 
 const uploader: Uploader = choose<Uploader>({ web: () => ({ kick: webKickUploads }), ...(isAndroidApp() ? { tauri: () => new NativeUploader() } : {}) })

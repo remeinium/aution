@@ -33,21 +33,32 @@ export const normalize = (text: string) => text.toLowerCase().replace(/[‘’]/
  * Ties a model-written quote back to words actually spoken. Exact match first; otherwise the closest
  * sentence if it shares most of the words; otherwise null (the item is dropped and counted).
  */
-export function anchorQuote(transcript: string, quote: string): string | null {
+export function anchorQuote(transcript: string, quote: string, prepared: PreparedTranscript = prepareTranscript(transcript)): string | null {
   const wanted = normalize(quote)
   if (!wanted) return null
-  if (normalize(transcript).includes(wanted)) return quote.trim().slice(0, 240)
+  if (prepared.normalized.includes(wanted)) return quote.trim().slice(0, 240)
   const wantedWords = new Set(wanted.split(' '))
   let best: { score: number; sentence: string } | null = null
-  for (const sentence of transcript.split(/(?<=[.!?])\s+|\n+/)) {
-    const words = new Set(normalize(sentence).split(' ').filter(Boolean))
-    if (!words.size) continue
+  for (const { sentence, words } of prepared.sentences()) {
     let shared = 0
     for (const word of wantedWords) if (words.has(word)) shared += 1
     const score = shared / wantedWords.size
-    if (!best || score > best.score) best = { score, sentence: sentence.trim() }
+    if (!best || score > best.score) best = { score, sentence }
   }
   return best && best.score >= 0.7 ? best.sentence.slice(0, 240) : null
+}
+
+/** A transcript normalised once, so checking many quotes against it does not redo that work (and re-split it) for every quote. */
+export interface PreparedTranscript { normalized: string; sentences: () => Array<{ sentence: string; words: Set<string> }> }
+export function prepareTranscript(transcript: string): PreparedTranscript {
+  let cache: Array<{ sentence: string; words: Set<string> }> | null = null
+  return {
+    normalized: normalize(transcript),
+    sentences: () => cache ??= transcript.split(/(?<=[.!?])\s+|\n+/).flatMap(sentence => {
+      const words = new Set(normalize(sentence).split(' ').filter(Boolean))
+      return words.size ? [{ sentence: sentence.trim(), words }] : []
+    }),
+  }
 }
 
 const str = (value: unknown, max: number) => (typeof value === 'string' ? value.trim().slice(0, max) : '')
@@ -68,12 +79,13 @@ function priority(value: unknown): Priority {
 /** Checks the model's JSON against the transcript. Anything not backed by spoken words is dropped and counted. */
 export function cleanDigest(raw: unknown, transcript: string): Omit<Digest, 'model' | 'createdAt'> {
   const data = record(raw)
+  const prepared = prepareTranscript(transcript)
   let dropped = 0
   const anchored = <T>(items: unknown, build: (item: Record<string, unknown>, quote: string) => T | null): T[] => {
     const out: T[] = []
     for (const item of list(items)) {
       const entry = record(item)
-      const quote = anchorQuote(transcript, str(entry.quote, 400))
+      const quote = anchorQuote(transcript, str(entry.quote, 400), prepared)
       const built = quote ? build(entry, quote) : null
       if (built) out.push(built); else dropped += 1
     }
@@ -198,6 +210,7 @@ export async function chatJson(config: Llm, system: string, user: string, fetchI
 
 /** Splits a long transcript on sentence boundaries into pieces of at most `max` characters. */
 export function chunkText(text: string, max: number): string[] {
+  if (!Number.isInteger(max) || max < 1) throw new RangeError(`chunkText needs a positive whole number of characters, not ${max}`) // 0 or NaN would never advance and hang the server
   if (text.length <= max) return [text]
   const chunks: string[] = []
   let current = ''

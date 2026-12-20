@@ -30,6 +30,8 @@ export async function runCli(command: string[], prompt: string, options: { timeo
   try {
     return await new Promise<string>((resolve, reject) => {
       const child = spawn(program, args, { cwd, env: options.env ?? cliEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] })
+      child.stdout.setEncoding('utf8') // decode whole characters: a multi-byte one split across two chunks would turn into U+FFFD and break the quotes
+      child.stderr.setEncoding('utf8')
       let out = ''
       let err = ''
       let over = false

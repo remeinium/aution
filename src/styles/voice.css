@@ -237,3 +237,12 @@ button.segment-time:hover { color: var(--color-text); text-decoration: underline
 .update-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 12px 16px; border: 1px solid #2f4a36; border-radius: var(--radius-card); background: #14211a; color: var(--color-text); font-size: 13px; line-height: 1.5; }
 .update-actions { display: inline-flex; align-items: center; gap: 14px; }
 .update-banner .text-link { background: none; border: 0; cursor: pointer; padding: 0; }
+
+/* Writing a recording down: a bar with the time left, under the note's status and on the transcript screen. */
+.transcribe-progress { display: grid; gap: 6px; margin-top: 8px; max-width: 360px; }
+.transcribe-track { position: relative; height: var(--progress-height); border-radius: var(--radius-pill); background: var(--color-surface-raised); overflow: hidden; }
+.transcribe-fill { height: 100%; border-radius: inherit; background: var(--color-focus); transition: width var(--motion-progress) ease; }
+.transcribe-fill.indeterminate { width: 35%; animation: transcribe-slide 1.4s ease-in-out infinite; }
+.transcribe-label { font-size: var(--font-size-sm); color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+@keyframes transcribe-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+@media (prefers-reduced-motion: reduce) { .transcribe-fill { transition: none; } .transcribe-fill.indeterminate { animation: none; width: 100%; opacity: 0.5; } }
