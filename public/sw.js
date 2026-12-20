@@ -205,7 +205,9 @@ async function flush(options) {
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE)
-    await Promise.all(PRECACHE.map(url => cache.add(new Request(url, { cache: 'reload' })).catch(() => undefined)))
+    // The app shell must be cached, or the first offline start fails and activate would delete the old, working cache.
+    // Failing here keeps the previous worker in charge and the browser tries the install again later.
+    await Promise.all(PRECACHE.map(url => cache.add(new Request(url, { cache: 'reload' })).catch(error => { if (url === './' || url === 'index.html') throw error })))
     await self.skipWaiting()
   })())
 })
@@ -230,7 +232,10 @@ self.addEventListener('fetch', event => {
     const cached = await caches.match(request)
     if (cached) return cached
     const response = await fetch(request)
-    if (response.ok) (await caches.open(CACHE)).put(request, response.clone())
+    if (response.status === 200) { // not 206: a partial response cannot be cached and put() would throw
+      const copy = response.clone()
+      event.waitUntil(caches.open(CACHE).then(cache => cache.put(request, copy)).catch(() => undefined))
+    }
     return response
   })())
 })

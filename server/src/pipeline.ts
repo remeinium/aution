@@ -1,8 +1,8 @@
 import type { Brain } from './brain.ts'
 import { digestNote, type DigestProgress } from './digest.ts'
-import { transcribeBytes, type Fetch } from './stt.ts'
+import { transcribeBytes, type Fetch, type SttProgress } from './stt.ts'
 import type { Digest, NoteState } from './types.ts'
-import { NoteGone, PermanentError, RateLimited, errorText, limitWaitMs, retryDelayMs } from './util.ts'
+import { NoteGone, PermanentError, RateLimited, ServiceDown, errorText, limitWaitMs, retryDelayMs } from './util.ts'
 
 export interface PipelineOptions { fetch?: Fetch; retryDelay?: (attempts: number) => number; log?: (message: string) => void }
 
@@ -17,7 +17,29 @@ export interface PipelineStatus {
   needs: string[]
 }
 
+/** How far one note's transcription has got, for the person who recorded it. */
+export interface NoteProgress {
+  /** `preparing`: the recording is being fetched for the transcriber. `transcribing`: the words are being written. */
+  phase: 'preparing' | 'transcribing'
+  /** 0 to 1, or null while the length of the recording is not known yet. */
+  fraction: number | null
+  /** Seconds left, from how fast it has actually been going. Null until there is enough movement to say. */
+  etaSec: number | null
+  /** Seconds since this note's transcription started. */
+  elapsedSec: number
+}
+
+/** Movement is measured over at least this long before an ETA is offered: the first seconds say nothing about the rest. */
+const ETA_MIN_MS = 8000
+
 const TRIM_EVERY_MS = 10 * 60_000
+/** How many notes' files are read at once when counting what is waiting. */
+const STATUS_BATCH = 8
+/**
+ * When a service this one depends on is down, a note is retried this many times (retry delays grow to 15 minutes, so about
+ * five hours) before it is marked failed. The usual limit (MAX_ATTEMPTS) is for a note that itself cannot be processed.
+ */
+const OUTAGE_ATTEMPTS = 24
 
 /** Moves each note through transcribe → digest → file. Every stage is saved to disk, so a restart picks up where it stopped. */
 export class Pipeline {
@@ -35,6 +57,14 @@ export class Pipeline {
   private limitStreak = 0
   private lastTrim = 0
   private trimming = false
+  /**
+   * Notes with nothing left for this pass to do (sorted, or filed and waiting for the assistant). Without it every pass
+   * would reopen four files of every note ever recorded, every few seconds; with Drive that is hundreds of API calls.
+   * Memory only: after a restart the first pass looks at everything once, which also catches work a crash left half done.
+   */
+  private readonly settled = new Set<string>()
+  /** Notes being transcribed right now (one at a time per person), with what the transcriber last reported. */
+  private readonly working = new Map<string, { startedAt: number; reported: SttProgress | null; firstAt: number; firstDone: number }>()
 
   constructor(brain: Brain, options: PipelineOptions = {}) {
     this.brain = brain
@@ -45,6 +75,7 @@ export class Pipeline {
 
   start(): void {
     this.stopped = false
+    this.settled.clear()
     this.timer = setInterval(() => this.kick(), this.brain.config.workerIntervalMs)
     this.kick()
   }
@@ -70,8 +101,41 @@ export class Pipeline {
     while (this.running) await this.running
   }
 
+  /** Progress of this note's transcription, or null when it is not being transcribed at this moment. */
+  transcriptionProgress(id: string): NoteProgress | null {
+    const work = this.working.get(id)
+    if (!work) return null
+    const now = Date.now()
+    const elapsedSec = Math.round((now - work.startedAt) / 1000)
+    const report = work.reported
+    if (!report) return { phase: 'preparing', fraction: null, etaSec: null, elapsedSec }
+    const fraction = report.total > 0 ? Math.min(1, Math.max(0, report.done / report.total)) : null
+    let etaSec: number | null = null
+    if (report.total > 0 && work.firstAt) {
+      const moved = report.done - work.firstDone
+      const took = now - work.firstAt
+      if (moved > 0 && took >= ETA_MIN_MS) etaSec = Math.max(0, Math.round(((report.total - report.done) / moved) * (took / 1000)))
+    }
+    return { phase: 'transcribing', fraction, etaSec, elapsedSec }
+  }
+
+  /** Progress of every note this person has being transcribed (at most one: the transcriber takes one recording at a time). */
+  progressAll(): Record<string, NoteProgress> {
+    const out: Record<string, NoteProgress> = {}
+    for (const id of this.working.keys()) { const progress = this.transcriptionProgress(id); if (progress) out[id] = progress }
+    return out
+  }
+
+  private record(id: string, report: SttProgress): void {
+    const work = this.working.get(id)
+    if (!work) return
+    work.reported = report
+    if (!work.firstAt && report.done > 0) { work.firstAt = Date.now(); work.firstDone = report.done }
+  }
+
   async retry(id: string): Promise<boolean> {
     if (!(await this.brain.store.has(id))) return false
+    this.settled.delete(id)
     await this.brain.store.writeState(id, { attempts: 0, nextAttemptAt: null, lastError: null, failed: false, stage: null })
     this.kick()
     return true
@@ -82,10 +146,18 @@ export class Pipeline {
     const ids = await store.ids()
     const failed: PipelineStatus['failed'] = []
     let waiting = 0
-    for (const id of ids) {
-      const state = await store.state(id)
-      if (state.failed) failed.push({ id, stage: state.stage, error: state.lastError })
-      else if (!index.note(id) || (config.llm && !(await store.digest(id)))) waiting += 1
+    const todo = ids.filter(id => !this.settled.has(id))
+    for (let at = 0; at < todo.length; at += STATUS_BATCH) {
+      // A few notes at a time: Drive answers each read slowly, and one after another they add up to seconds.
+      const batch = await Promise.all(todo.slice(at, at + STATUS_BATCH).map(async id => {
+        const state = await store.state(id)
+        if (state.failed) return { id, state, waiting: false }
+        return { id, state, waiting: !index.note(id) || (config.llm !== null && !(await store.digest(id))) }
+      }))
+      for (const item of batch) {
+        if (item.state.failed) failed.push({ id: item.id, stage: item.state.stage, error: item.state.lastError })
+        else if (item.waiting) waiting += 1
+      }
     }
     const needs: string[] = []
     if (!config.stt) needs.push('STT_BASE_URL (voice notes cannot be transcribed yet)')
@@ -93,7 +165,10 @@ export class Pipeline {
   }
 
   private async pass(): Promise<void> {
-    for (const id of await this.brain.store.ids()) {
+    const ids = await this.brain.store.ids()
+    if (this.settled.size) { const present = new Set(ids); for (const id of this.settled) if (!present.has(id)) this.settled.delete(id) } // deleted notes
+    for (const id of ids) {
+      if (this.settled.has(id)) continue
       // Reading one note's state can fail on its own (a Drive call timing out); the rest of this person's notes still get their turn.
       try { await this.process(id) } catch (error) { this.log(`could not work on ${id.slice(0, 8)} this time: ${errorText(error)}`) }
     }
@@ -161,9 +236,12 @@ export class Pipeline {
       if (!transcript) {
         if (!config.stt) return
         stage = 'transcribe'
-        const audio = await store.audioBytes(meta)
-        if (!audio) throw new PermanentError('This note has no audio and no text to work from.')
-        transcript = await transcribeBytes(config.stt, audio, meta.audioFile ?? 'audio.webm', meta.mime, this.fetch)
+        this.working.set(id, { startedAt: Date.now(), reported: null, firstAt: 0, firstDone: 0 })
+        try {
+          const audio = await store.audioBlob(meta)
+          if (!audio) throw new PermanentError('This note has no audio and no text to work from.')
+          transcript = await transcribeBytes(config.stt, audio, meta.audioFile ?? 'audio.webm', meta.mime, this.fetch, { job: id, onProgress: report => this.record(id, report) })
+        } finally { this.working.delete(id) }
         await store.writeTranscript(id, transcript)
         worked = true
         await this.brain.fileNote(id) // searchable straight away, even if the language model is down
@@ -190,11 +268,13 @@ export class Pipeline {
       if (!row || (digest && !row.digested)) await this.brain.fileNote(id)
       if (worked && digest) await this.releaseAudio(id) // transcribed and digested: the storage may now drop its local copy of the audio. Held until then, so the way back to the audio stays open.
       if (state.attempts || state.lastError) await store.writeState(id, { attempts: 0, nextAttemptAt: null, lastError: null, failed: false, stage: null })
+      if (digest || !config.llm) this.settled.add(id) // nothing more for this pass to do with it
     } catch (error) {
       if (error instanceof NoteGone || !(await store.has(id))) return // deleted while we were working on it
       if (error instanceof RateLimited) { await this.waitForLimit(id, state, stage, error); return }
       const attempts = state.attempts + 1
-      const permanent = error instanceof PermanentError || attempts >= config.maxAttempts
+      const limit = error instanceof ServiceDown ? Math.max(OUTAGE_ATTEMPTS, config.maxAttempts) : config.maxAttempts
+      const permanent = error instanceof PermanentError || attempts >= limit
       this.log(`${stage ?? 'process'} failed for ${id.slice(0, 8)} (attempt ${attempts}${permanent ? ', giving up' : ''}): ${errorText(error)}`)
       await store.writeState(id, { attempts, nextAttemptAt: permanent ? null : Date.now() + this.retryDelay(attempts), lastError: errorText(error).slice(0, 500), failed: permanent, stage })
     }

@@ -30,6 +30,8 @@ import { NoteGone, UUID } from './util.ts'
 
 const FOLDER = 'application/vnd.google-apps.folder'
 const FIELDS = 'id,name,mimeType,size,parents,appProperties,createdTime'
+/** How long a listing of note folders is reused. */
+const LINKS_TTL_MS = 30_000
 const RECENT_MS = 10 * 60_000 // Drive's search index lags; files this process wrote are trusted for this long
 const MEMO_MS = 3_000 // a note's file list is reused briefly (a rebuild reads four files per note)
 const CACHE_TTL_MS = 10 * 60_000
@@ -243,7 +245,7 @@ export class DriveStorage implements NoteStorage {
           await discard(response)
           if (refreshed) throw new DriveNotConnected('Google Drive rejected a fresh access token: access was probably revoked.')
           refreshed = true
-          token = await this.tokens.accessToken(userId)
+          token = await this.tokens.accessToken(userId, { fresh: true })
           attempt -= 1
           continue
         }
@@ -499,16 +501,27 @@ export class DriveStorage implements NoteStorage {
     return [...ids].filter(id => UUID.test(id)).sort()
   }
 
+  /** Each note's folder in this person's Drive, listed at most once per LINKS_TTL_MS however many callers ask at once. */
+  private readonly noteFolders = new Map<string, { at: number; folders: Promise<Array<{ note: string; folder: string }>> }>()
+
   /** Each note is a folder in the person's Drive. A link opens that folder. */
   async links(userId: string): Promise<Record<string, string>> {
     checkUser(userId)
     const state = this.state(userId)
     const out: Record<string, string> = {}
     const open = (id: string) => `https://drive.google.com/drive/folders/${encodeURIComponent(id)}`
-    for (const folder of await this.listFiles(userId, `${marker('vbRole', 'note')} and trashed = false`, 'id,appProperties')) {
-      const note = folder.appProperties?.vbNote
-      if (note && UUID.test(note) && !state.tombstones.has(folder.id)) out[note] = open(folder.id)
+    // The app asks on every sync, and listing every note folder costs a Drive call per thousand notes: share one answer for a short while.
+    let cached = this.noteFolders.get(userId)
+    if (!cached || this.now() - cached.at > LINKS_TTL_MS) {
+      const folders = this.listFiles(userId, `${marker('vbRole', 'note')} and trashed = false`, 'id,appProperties').then(found => found.flatMap(folder => {
+        const note = folder.appProperties?.vbNote
+        return note && UUID.test(note) ? [{ note, folder: folder.id }] : []
+      }))
+      cached = { at: this.now(), folders }
+      this.noteFolders.set(userId, cached)
+      folders.catch(() => { if (this.noteFolders.get(userId) === cached) this.noteFolders.delete(userId) }) // do not remember a failure
     }
+    for (const { note, folder } of await cached.folders) if (!state.tombstones.has(folder)) out[note] = open(folder)
     // A note made a moment ago may not be in Drive's search yet; its meta file still knows the folder it is in.
     for (const entry of state.recent.values()) {
       const note = entry.file.appProperties?.vbNote
@@ -649,30 +662,46 @@ export class DriveStorage implements NoteStorage {
     }
   }
 
+  /** One download of a given recording at a time: a second caller waits for the first and then reads its local copy. */
+  private readonly fetching = new KeyedLock()
+
   async getStream(userId: string, noteId: string, filename: string): Promise<StoredStream | null> {
     checkUser(userId); checkNote(noteId); checkFile(filename)
     const local = this.localFile(userId, noteId, filename)
-    const size = await stat(local).then(info => info.size, () => null)
-    if (size !== null && isAudioFile(filename)) return { stream: Readable.toWeb(createReadStream(local)) as unknown as ReadableStream<Uint8Array>, size }
-    const files = await this.snapshot(userId, noteId)
-    const entry = metaOf(files) ? fileNamed(files, filename) : undefined
-    if (!entry) return null
-    const response = await this.download(userId, entry.id)
-    if (!response?.body) { this.touch(`${userId}/${noteId}`); return null }
-    if (!isAudioFile(filename)) return { stream: response.body as ReadableStream<Uint8Array>, size: entry.size === undefined ? null : Number(entry.size) }
-    // Fetched back from Drive into a local file (never held in memory). Under `keep` it becomes the working copy;
-    // under `drop-after-digest` it is deleted as soon as the reader is done with it.
-    const tmp = `${local}.${randomBytes(4).toString('hex')}.tmp`
-    await mkdir(dirname(local), { recursive: true })
-    try { await pump(Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]), createWriteStream(tmp)) } catch (error) { await rm(tmp, { force: true }); throw error }
-    const written = (await stat(tmp)).size
-    if (entry.size !== undefined && Number(entry.size) !== written) { await rm(tmp, { force: true }); throw new DriveError('Google Drive sent a different amount of audio than it lists', 0, 'size-mismatch', true) }
-    const keep = this.policy(userId).retainAudio === 'keep'
-    const path = keep ? local : tmp
-    if (keep) await rename(tmp, local)
-    const reader = createReadStream(path)
-    if (!keep) reader.once('close', () => { void rm(tmp, { force: true }) })
-    return { stream: Readable.toWeb(reader) as unknown as ReadableStream<Uint8Array>, size: written }
+    const audio = isAudioFile(filename)
+    const open = (path: string, size: number) => ({ stream: Readable.toWeb(createReadStream(path)) as unknown as ReadableStream<Uint8Array>, size })
+    const have = await stat(local).then(info => info.size, () => null)
+    if (have !== null && audio) return open(local, have)
+    if (!audio) {
+      const files = await this.snapshot(userId, noteId)
+      const entry = metaOf(files) ? fileNamed(files, filename) : undefined
+      if (!entry) return null
+      const response = await this.download(userId, entry.id)
+      if (!response?.body) { this.touch(`${userId}/${noteId}`); return null }
+      return { stream: response.body as ReadableStream<Uint8Array>, size: entry.size === undefined ? null : Number(entry.size) }
+    }
+    return this.fetching.run(local, async () => {
+      const arrived = await stat(local).then(info => info.size, () => null) // a caller ahead of us may have just brought it back
+      if (arrived !== null) return open(local, arrived)
+      const files = await this.snapshot(userId, noteId)
+      const entry = metaOf(files) ? fileNamed(files, filename) : undefined
+      if (!entry) return null
+      const response = await this.download(userId, entry.id)
+      if (!response?.body) { this.touch(`${userId}/${noteId}`); return null }
+      // Fetched back from Drive into a local file (never held in memory). Under `keep` it becomes the working copy;
+      // under `drop-after-digest` it is deleted as soon as the reader is done with it.
+      const tmp = `${local}.${randomBytes(4).toString('hex')}.tmp`
+      await mkdir(dirname(local), { recursive: true })
+      try { await pump(Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]), createWriteStream(tmp)) } catch (error) { await rm(tmp, { force: true }); throw error }
+      const written = (await stat(tmp)).size
+      if (entry.size !== undefined && Number(entry.size) !== written) { await rm(tmp, { force: true }); throw new DriveError('Google Drive sent a different amount of audio than it lists', 0, 'size-mismatch', true) }
+      const keep = this.policy(userId).retainAudio === 'keep'
+      if (keep) await rename(tmp, local)
+      const reader = createReadStream(keep ? local : tmp)
+      // The copy goes when the reader is done with it, or gives up on it (a consumer that is cancelled never reads to the end).
+      if (!keep) reader.once('close', () => { void rm(tmp, { force: true }) })
+      return { stream: Readable.toWeb(reader) as unknown as ReadableStream<Uint8Array>, size: written }
+    })
   }
 
   /** `trash` moves to Drive's trash (a person's own delete); otherwise erases (this app's own leftovers and rollbacks). */

@@ -115,7 +115,14 @@ export class VoiceRecorder implements Recorder {
         .then(() => undefined)
         .catch(() => this.set({ warning: 'This device is running out of storage. Stop and save this note.' }))
     }
-    this.stopped = new Promise(resolve => { recorder.onstop = () => resolve() })
+    this.stopped = new Promise(resolve => {
+      recorder.onstop = () => {
+        resolve()
+        // The browser stopped on its own (it was not our stop()): the clock would keep running over silence. Save what there is.
+        if (this.snapshot.state === 'recording' || this.snapshot.state === 'paused') { this.set({ warning: 'The recording was stopped by the browser. What was captured is saved.' }); void this.stop() }
+      }
+    })
+    recorder.onerror = () => { if (this.snapshot.state === 'recording' || this.snapshot.state === 'paused') { this.set({ warning: 'The recorder hit an error. What was captured is saved.' }); void this.stop() } }
 
     const track = this.stream?.getAudioTracks()[0]
     if (track) {
@@ -205,26 +212,34 @@ export class VoiceRecorder implements Recorder {
     const durationMs = Math.round(this.elapsedMs())
     this.set({ state: 'stopping' })
     if (recorder.state !== 'inactive') recorder.stop()
-    await this.stopped
-    await this.writes
-    this.cleanupDevices()
-
-    const chunks = await readChunks(note.id)
-    const blob = new Blob(chunks, { type: this.mime.split(';')[0] || 'audio/webm' })
     let saved: Note | null = null
-    if (blob.size > 0) {
-      await saveAudio(note.id, blob)
-      saved = (await updateNote(note.id, { status: 'local', size: blob.size, durationMs, marks: [...this.marks] })) ?? null
-      await clearChunks(note.id)
-    } else {
-      await deleteNoteCompletely(note.id)
+    let problem: string | null = null
+    try {
+      await this.stopped
+      await this.writes.catch(() => undefined) // a chunk that could not be written already raised its own warning; keep the rest
+      this.cleanupDevices()
+      const chunks = await readChunks(note.id)
+      const blob = new Blob(chunks, { type: this.mime.split(';')[0] || 'audio/webm' })
+      if (blob.size > 0) {
+        await saveAudio(note.id, blob)
+        saved = (await updateNote(note.id, { status: 'local', size: blob.size, durationMs, marks: [...this.marks] })) ?? null
+        await clearChunks(note.id)
+      } else {
+        await deleteNoteCompletely(note.id)
+      }
+    } catch {
+      // Storage refused (full, or the database was closed). The chunks are still there: they are rebuilt the next time the app opens.
+      problem = 'This recording could not be saved right now. What was captured is kept and will be recovered the next time the app opens.'
+    } finally {
+      // Whatever happened, the recorder must become usable again and the lock must go, or the button stays disabled until a reload.
+      this.cleanupDevices()
+      this.releaseRecordingLock?.()
+      this.releaseRecordingLock = null
+      this.note = null
+      this.recorder = null
+      this.set({ state: 'idle', noteId: null, marks: 0, warning: problem ?? (saved ? null : 'Nothing was recorded.') })
+      notifyChanged()
     }
-    this.releaseRecordingLock?.()
-    this.releaseRecordingLock = null
-    this.note = null
-    this.recorder = null
-    this.set({ state: 'idle', noteId: null, marks: 0, warning: saved ? null : 'Nothing was recorded.' })
-    notifyChanged()
     if (saved) kickUploads()
     return saved
   }

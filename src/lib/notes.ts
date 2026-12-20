@@ -77,10 +77,12 @@ export async function audioDuration(file: Blob): Promise<number> {
   return new Promise(resolve => {
     const url = URL.createObjectURL(file)
     const audio = new Audio()
-    const finish = (ms: number) => { URL.revokeObjectURL(url); resolve(ms) }
+    let done = false
+    const finish = (ms: number) => { if (done) return; done = true; URL.revokeObjectURL(url); resolve(ms) }
     audio.preload = 'metadata'
     audio.onloadedmetadata = () => finish(Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : 0)
     audio.onerror = () => finish(0)
+    setTimeout(() => finish(0), 10_000) // some formats fire neither event on some browsers; importing must not hang on them
     audio.src = url
   })
 }
@@ -107,7 +109,9 @@ export async function downloadNote(id: string): Promise<void> {
   if (!note || !blob) return
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
-  const stamp = new Date(note.createdAt).toISOString().slice(0, 16).replace(/[:T]/g, '-')
+  const at = new Date(note.createdAt) // local time, like everywhere else in the app (toISOString would name it in UTC)
+  const two = (value: number) => String(value).padStart(2, '0')
+  const stamp = `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}-${two(at.getHours())}-${two(at.getMinutes())}`
   link.href = url
   link.download = `voice-note-${stamp}.${extensionFor(note.mime)}`
   document.body.append(link)

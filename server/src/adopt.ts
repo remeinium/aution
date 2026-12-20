@@ -45,7 +45,7 @@ export function adoptOwner(dataDir: string, email: string, apply: boolean): Adop
       // Folders first: if one fails nothing else has changed, and running it again picks up where it stopped.
       mkdirSync(target, { recursive: true })
       const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 14)
-      if (existsSync(inbox)) {
+      if (notes > 0) { // with nothing to move, leave the person's own inbox where it is: swapping it for an empty one would hide their notes
         if (existsSync(join(target, 'inbox'))) renameSync(join(target, 'inbox'), join(target, `inbox.unused-${stamp}`)) // an empty folder the server made
         renameSync(inbox, join(target, 'inbox'))
       }

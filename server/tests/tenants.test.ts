@@ -6,7 +6,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Config } from '../src/config.ts'
 import { Browser, CLIENT_ID, CLIENT_SECRET, FakeGoogle, signIn, type Identity } from './fake-google.ts'
-import { INGEST, NOTE_ID, fakeLlm, fakeStt, freePort, run, tempDir, testConfig, upload, waitFor, type Fake, type Running } from './helpers.ts'
+import { DAYS_SINCE_NOTE, INGEST, NOTE_ID, fakeLlm, fakeStt, freePort, run, tempDir, testConfig, upload, waitFor, type Fake, type Running } from './helpers.ts'
 
 const ALICE: Identity = { sub: '1001', email: 'alice@example.com', name: 'Alice' }
 const BOB: Identity = { sub: '1002', email: 'bob@example.com', name: 'Bob' }
@@ -105,14 +105,14 @@ describe('each person has their own notes, index and vault', () => {
   it('shows another person nothing: their status, and what they can search, read and list', async () => {
     expect(await status(bob.device)).toMatchObject({ notes: 0 })
     expect((await ask(bob.mcp, 'search', { query: 'bank' })).text).toBe('No notes or wiki pages match "bank".')
-    expect((await ask(bob.mcp, 'recent', { days: 30 })).text).not.toContain(NOTE_ID.slice(0, 8))
+    expect((await ask(bob.mcp, 'recent', { days: DAYS_SINCE_NOTE })).text).not.toContain(NOTE_ID.slice(0, 8))
     expect((await ask(bob.mcp, 'open_loops')).text).toBe('No open tasks.')
     expect((await ask(alice.mcp, 'open_loops')).text).toContain('Call the bank')
     expect((await ask(alice.mcp, 'search', { query: 'bank' })).text).toContain(NOTE_ID.slice(0, 8))
   })
 
   it('does not let another person read, rename, tick off or find a note by its id, ref, title or task', async () => {
-    const aliceRecent = (await ask(alice.mcp, 'recent', { days: 30 })).text
+    const aliceRecent = (await ask(alice.mcp, 'recent', { days: DAYS_SINCE_NOTE })).text
     expect(aliceRecent).toContain(NOTE_ID.slice(0, 8))
     const title = /“([^”]+)”/.exec(aliceRecent)?.[1] as string
     const task = /ref ([0-9a-f]{8}#\d+)/.exec((await ask(alice.mcp, 'open_loops')).text)?.[1] as string
@@ -125,7 +125,7 @@ describe('each person has their own notes, index and vault', () => {
     for (const wanted of [task, 'call the bank']) expect((await ask(bob.mcp, 'update_task', { task: wanted, status: 'done' })).isError, wanted).toBe(true)
     expect((await ask(alice.mcp, 'open_loops')).text).toContain('Call the bank') // still open
     expect((await ask(alice.mcp, 'get_note', { note: NOTE_ID })).text).toContain('Remind me to call the bank')
-    expect((await ask(alice.mcp, 'recent', { days: 30 })).text).not.toContain('Hijacked')
+    expect((await ask(alice.mcp, 'recent', { days: DAYS_SINCE_NOTE })).text).not.toContain('Hijacked')
   })
 
   it('keeps the wiki apart too: a page one person writes does not exist for the other', async () => {
@@ -166,7 +166,7 @@ describe('each person has their own notes, index and vault', () => {
     expect((await fetch(`${origin}/v1/notes/${NOTE_ID}/retry`, { method: 'POST', headers: as })).status).toBe(404)
     expect(await status(alice.device)).toMatchObject({ notes: 1 })
     expect(existsSync(join(dir.dir, 'users', '1001', 'inbox', NOTE_ID, 'meta.json'))).toBe(true)
-    expect((await ask(alice.mcp, 'recent', { days: 30 })).text).not.toContain('Hijacked')
+    expect((await ask(alice.mcp, 'recent', { days: DAYS_SINCE_NOTE })).text).not.toContain('Hijacked')
   })
 
   it('treats the same note id from two people as two notes, not a duplicate of one', async () => {

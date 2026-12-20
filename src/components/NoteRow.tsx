@@ -11,6 +11,8 @@ import { useOnline, useSettings, useToast } from '../lib/hooks'
 import type { Note } from '../lib/types'
 import { describeStatus } from '../lib/statusView'
 import { StatusLabel } from './StatusLabel'
+import { TranscribeBar } from './TranscribeBar'
+import { useTranscribing } from '../lib/progressStore'
 
 export function NoteRow({ note, now, onDelete }: { note: Note; now: number; onDelete: (note: Note) => void }) {
   const [open, setOpen] = useState(false)
@@ -26,6 +28,7 @@ export function NoteRow({ note, now, onDelete }: { note: Note; now: number; onDe
   const [deleting, setDeleting] = useState(false)
   const online = useOnline()
   const view = describeStatus(note, settings, now, online)
+  const writing = useTranscribing()[note.id]
   const heading = note.title || note.remoteTitle || defaultTitle(note.createdAt)
   const panel = `note-${note.id}`
 
@@ -73,6 +76,7 @@ export function NoteRow({ note, now, onDelete }: { note: Note; now: number; onDe
         <span className="note-title">{heading}</span>
         <span className="note-meta">{clockTime(note.createdAt)} · {formatDuration(note.durationMs)} · {formatBytes(note.size)}{note.recovered ? ' · recovered' : ''}{batteryLabel(note) ? ` · ${batteryLabel(note)}` : ''}</span>
         <StatusLabel view={view} />
+        {note.status === 'uploaded' && writing && <TranscribeBar progress={writing} />}
       </span>
       <ChevronDown size={16} aria-hidden="true" className="note-chevron" />
     </button>

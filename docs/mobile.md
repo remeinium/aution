@@ -324,6 +324,27 @@ armv7 phone.
   `REQUEST_INSTALL_PACKAGES` and a FileProvider for `cacheDir/updates`). Android asks once to allow installs from aution.
 - `APP_VERSION` now comes from `package.json` at build time (it was a stale copy saying 0.2.0).
 
+### After 0.2.3: transcription progress, and a hardening pass (0.2.4)
+
+- **Transcription progress bar with the time left**, under a note in the Library and on its transcript screen. Only the
+  person who recorded it sees it: it is served from their own pipeline (`GET /v1/progress`, and `progress` on the
+  202 answer of `GET /v1/notes/<id>/transcript`), behind their own device token. The Whisper server reports how many
+  seconds of audio it has got through (`GET /v1/audio/progress/<job>`); the time left comes from how fast it has actually
+  been going, and is held back for the first 8 seconds of movement.
+- **Hours-long recordings no longer crash the transcriber.** Whisper decoded the whole file into memory at once, so a
+  143-minute recording took the container down 18 times in a row. It now reads the file as a stream, a few minutes at a
+  time, cut at the quietest moment, so memory stays flat (peak 2.8 GB on that recording, no restart).
+- **A transcriber outage no longer fails notes.** Connection errors and 502/503/504 keep retrying for hours (24 tries, up to 15
+  minutes apart) instead of giving up after 8 quick attempts.
+- **Uploads stream to disk** instead of being parsed in memory, so a long recording cannot exhaust the 512 MB container.
+- Server fixes: a Drive 401 now gets a freshly issued token (it used to be sent the same refused one); the search index
+  deletes by key instead of scanning every transcript; quote matching no longer re-reads the whole transcript for every
+  item; `git` calls and downloads cannot hang the vault lock; numbers in the environment are validated; Drive note links
+  are listed once per 30 s instead of on every app sync; `TRUST_PROXY` is configurable.
+- App fixes: recovering an interrupted recording from two tabs no longer deletes it; a failed save on stop no longer leaves
+  the recorder stuck; a failed upload pass always schedules a retry and a forced retry is no longer lost to a plain one;
+  the screen wake lock is released reliably; the service worker fails its install instead of caching nothing.
+
 ### After 0.2.2: nothing is removed unless you choose it (0.2.3)
 
 - **No default deletes anything.** Before 0.2.3 the app removed audio from the phone by default (7 days after upload, and

@@ -152,6 +152,35 @@ describe('Drive search lags behind writes', () => {
   })
 })
 
+describe('bringing a recording back from Drive', () => {
+  it('downloads it once for callers that ask at the same time, and gives each a complete stream', async () => {
+    const { fake, storage, make } = await rig()
+    const audio = Uint8Array.from({ length: 300_000 }, (_, index) => index % 251)
+    await storage.createNote(OWNER_ID, A, { meta: meta(A), files: { 'audio.webm': audio } })
+    const cold = make({ cacheDir: (await tempDir()).dir })
+    const downloads = () => fake.count(seen => seen.query.alt === 'media')
+    const before = downloads()
+    const streams = await Promise.all([1, 2, 3].map(() => cold.getStream(OWNER_ID, A, 'audio.webm')))
+    for (const found of streams) expect((await readAll(found!.stream)).byteLength).toBe(audio.byteLength)
+    expect(downloads() - before).toBe(1)
+  })
+})
+
+describe('links to the notes in Drive', () => {
+  it('lists the folders once for callers that ask together or soon after one another, and still shows a new note at once', async () => {
+    const { fake, storage } = await rig()
+    await storage.createNote(OWNER_ID, A, { meta: meta(A) })
+    const listings = () => fake.count(seen => seen.method === 'GET' && seen.path === '/drive/v3/files' && (seen.query.q ?? '').includes('vbRole') && (seen.query.q ?? '').includes("'note'"))
+    const before = listings()
+    const answers = await Promise.all([storage.links!(OWNER_ID), storage.links!(OWNER_ID), storage.links!(OWNER_ID)])
+    expect(listings() - before).toBe(1)
+    expect(Object.keys(answers[0] as object)).toContain(A)
+    await storage.createNote(OWNER_ID, B, { meta: meta(B) })
+    expect(Object.keys(await storage.links!(OWNER_ID))).toEqual(expect.arrayContaining([A, B])) // from what this process just wrote
+    expect(listings() - before).toBe(1)
+  })
+})
+
 describe('tokens and access', () => {
   it('asks the provider for a fresh token once after a 401, then carries on', async () => {
     const tokens = new FakeTokens((user, call) => `tok-${user}-${call === 1 ? 'old' : 'new'}`)
@@ -160,6 +189,7 @@ describe('tokens and access', () => {
     expect(await storage.createNote(OWNER_ID, A, { meta: meta(A) })).toBe(true)
     expect(fake.requests.filter(seen => seen.status === 401)).toHaveLength(1)
     expect(tokens.calls.length).toBeGreaterThanOrEqual(2)
+    expect(tokens.fresh.slice(0, 2)).toEqual([false, true]) // the retry must not be handed the token that was just refused
     expect(fake.requests.at(-1)?.status).toBeLessThan(300)
   })
 
@@ -458,7 +488,9 @@ describe('audio on this machine (retainAudio)', () => {
     await storage.releaseAudio(OWNER_ID, A)
     const found = await storage.getStream(OWNER_ID, A, 'audio.webm')
     await found!.stream.cancel()
-    await new Promise(done => setTimeout(done, 80))
+    // The file goes when the stream closes; under a loaded machine that takes longer than any fixed pause, so wait for it.
+    const until = Date.now() + 5000
+    while ((await readdir(join(dir, OWNER_ID, A))).length && Date.now() < until) await new Promise(done => setTimeout(done, 20))
     expect(await readdir(join(dir, OWNER_ID, A))).toEqual([])
   })
 })

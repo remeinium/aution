@@ -1,4 +1,4 @@
-import { clearChunks, deleteNoteCompletely, listNotes, readChunks, saveAudio, updateNote } from './db'
+import { clearChunks, deleteNoteCompletely, getNote, listNotes, readChunks, saveAudio, updateNote } from './db'
 import { notifyChanged } from './changes'
 
 /**
@@ -6,7 +6,12 @@ import { notifyChanged } from './changes'
  * Their audio was saved in one-second chunks, so rebuild the file and queue it like any other note.
  * Returns how many notes were recovered.
  */
-export async function recoverInterrupted(): Promise<number> {
+export function recoverInterrupted(): Promise<number> {
+  // Two tabs opening together would both rebuild the same note, and the second would find its chunks already gone and delete the result.
+  return navigator.locks ? navigator.locks.request('tv-recover', recoverLocked) : recoverLocked()
+}
+
+async function recoverLocked(): Promise<number> {
   const held = new Set<string>()
   try {
     const state = await navigator.locks?.query()
@@ -18,6 +23,7 @@ export async function recoverInterrupted(): Promise<number> {
   let recovered = 0
   for (const note of await listNotes()) {
     if (note.status !== 'recording' || held.has(`tv-rec-${note.id}`)) continue
+    if ((await getNote(note.id))?.status !== 'recording') continue // finished or removed since the list was read
     const chunks = await readChunks(note.id)
     const blob = new Blob(chunks, { type: note.mime.split(';')[0] || 'audio/webm' })
     if (blob.size === 0) {

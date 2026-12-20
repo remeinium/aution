@@ -21,11 +21,21 @@ export class ScreenLock {
     try { await sentinel?.release() } catch { /* already released */ }
   }
 
-  private async acquire(): Promise<void> {
+  private acquiring: Promise<void> | null = null
+
+  /** One request at a time: two overlapping ones (hold() and a visibility change) would each get a sentinel and orphan one. */
+  private acquire(): Promise<void> {
+    this.acquiring ??= this.request().finally(() => { this.acquiring = null })
+    return this.acquiring
+  }
+
+  private async request(): Promise<void> {
     try {
       if (!('wakeLock' in navigator) || this.sentinel) return
-      this.sentinel = await navigator.wakeLock.request('screen')
-      this.sentinel.addEventListener('release', () => { this.sentinel = null })
+      const sentinel = await navigator.wakeLock.request('screen')
+      if (!this.wanted) { await sentinel.release().catch(() => undefined); return } // recording ended while the request was pending
+      this.sentinel = sentinel
+      sentinel.addEventListener('release', () => { if (this.sentinel === sentinel) this.sentinel = null })
     } catch {
       // Denied (low battery, unsupported). Recording still works.
     }

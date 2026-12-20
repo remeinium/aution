@@ -67,6 +67,16 @@ describe('the provider (with a clock it controls)', () => {
   beforeEach(async () => { dir = await tempDir(); now = Date.parse('2026-11-01T10:00:00Z'); active = true; google.refreshCalls = 0; drive = make(join(dir.dir, 'drive.sqlite')) })
   afterEach(async () => { drive.close(); await dir.clean() })
 
+  it('issues a new token when asked for a fresh one, because the held one was just refused', async () => {
+    const grant = connected()
+    expect(await drive.accessToken('1001')).toBe(grant.accessToken)
+    const fresh = await drive.accessToken('1001', { fresh: true })
+    expect(fresh).not.toBe(grant.accessToken)
+    expect(google.refreshCalls).toBe(1)
+    expect(await drive.accessToken('1001')).toBe(fresh) // and it is the one kept from then on
+    expect(google.refreshCalls).toBe(1)
+  })
+
   it('hands out the access token it holds, and renews it a minute before it runs out', async () => {
     const grant = connected()
     expect(await drive.accessToken('1001')).toBe(grant.accessToken)

@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { friendlyDay, fullDay } from '../src/mcp.ts'
-import { DIGEST, INGEST, NOTE_ID, fakeLlm, fakeStt, run, tempDir, testConfig, upload, waitFor, type Fake, type Running } from './helpers.ts'
+import { DAYS_SINCE_NOTE, DIGEST, INGEST, NOTE_ID, fakeLlm, fakeStt, run, tempDir, testConfig, upload, waitFor, type Fake, type Running } from './helpers.ts'
 
 const SECOND = '44444444-4444-4444-8444-444444444444'
 const TOKEN = 'static-mcp-token-0123456789'
@@ -37,7 +37,7 @@ afterEach(async () => { await client.close(); await server.stop(); await stt.clo
 
 describe('notes are named for people, not for the database', () => {
   it('shows titles and dates, and keeps ids out of sight', async () => {
-    for (const [tool, args] of [['brief', { topic: 'bank' }], ['search', { query: 'bank' }], ['recent', { days: 365 }], ['open_loops', {}]] as const) {
+    for (const [tool, args] of [['brief', { topic: 'bank' }], ['search', { query: 'bank' }], ['recent', { days: DAYS_SINCE_NOTE }], ['open_loops', {}]] as const) {
       const { text } = await call(tool, args)
       expect(text, tool).toContain(`“${DIGEST.title}”`)
       expect(text, tool).not.toMatch(UUID_ANYWHERE)

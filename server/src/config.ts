@@ -36,6 +36,8 @@ export interface Config {
   maxAttempts: number
   gitEnabled: boolean
   insecure: boolean
+  /** How many reverse proxies sit in front of this server (their X-Forwarded-For entries are believed). 0 = none: use the socket's address. */
+  trustProxy: number
 }
 
 /** How people prove who they are: Google, the legacy passphrase, or not at all (static tokens only). */
@@ -43,6 +45,14 @@ export const authMode = (config: Pick<Config, 'googleClientId' | 'googleClientSe
   config.googleClientId && config.googleClientSecret ? 'google' : config.ownerPassphrase ? 'passphrase' : 'none'
 
 const text = (value: string | undefined, fallback = '') => (value ?? fallback).trim()
+/** A number from the environment, or a clear error: `Number('abc')` is NaN, which would silently turn a timer into a busy loop or a limit into "never". */
+function numberFrom(env: Record<string, string | undefined>, name: string, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER): number {
+  const raw = env[name]?.trim()
+  if (!raw) return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be a whole number from ${min} to ${max}, not "${raw}".`)
+  return value
+}
 const trimSlash = (value: string) => value.replace(/\/+$/, '')
 
 /** Agent programs that can be asked to sort a note. Each reads the prompt from stdin unless an argument is `{prompt}`. */
@@ -59,7 +69,7 @@ export function splitCommand(line: string): string[] {
 
 function readLlm(env: Record<string, string | undefined>): Config['llm'] {
   const provider = text(env.LLM_PROVIDER).toLowerCase()
-  const maxInputChars = Number(env.LLM_MAX_INPUT_CHARS ?? 20_000)
+  const maxInputChars = numberFrom(env, 'LLM_MAX_INPUT_CHARS', 20_000, 1000)
   const known = ['openai', 'anthropic', 'cli', ...Object.keys(CLI_PRESETS)]
   if (provider && !known.includes(provider)) throw new Error(`LLM_PROVIDER "${provider}" is not one of: ${known.join(', ')}.`)
   if (provider === 'cli' || provider in CLI_PRESETS) {
@@ -103,7 +113,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (text(env.STT_BASE_URL).includes('generativelanguage.googleapis.com')) throw new Error('Gemini transcription was removed. Point STT_BASE_URL at your Whisper server.')
   const sttBase = trimSlash(text(env.STT_BASE_URL))
   return {
-    port: Number(env.PORT ?? 8787),
+    port: numberFrom(env, 'PORT', 8787, 0, 65535),
     host: text(env.HOST, '0.0.0.0'),
     dataDir: resolve(text(env.DATA_DIR, join(process.cwd(), 'data'))),
     publicUrl,
@@ -117,13 +127,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     tokenEncryptionKey,
     allowedOrigin: text(env.ALLOWED_ORIGIN, '*'),
     ownerTimezone: text(env.OWNER_TIMEZONE, 'UTC'),
-    stt: sttBase ? { provider: 'openai', baseUrl: sttBase, apiKey: text(env.STT_API_KEY), model: text(env.STT_MODEL, 'whisper-1'), language: text(env.STT_LANGUAGE, 'en'), maxMb: Number(env.STT_MAX_MB ?? 0), prompt: text(env.STT_PROMPT) } : null,
+    stt: sttBase ? { provider: 'openai', baseUrl: sttBase, apiKey: text(env.STT_API_KEY), model: text(env.STT_MODEL, 'whisper-1'), language: text(env.STT_LANGUAGE, 'en'), maxMb: numberFrom(env, 'STT_MAX_MB', 0, 0), prompt: text(env.STT_PROMPT) } : null,
     llm: readLlm(env),
     workerEnabled: env.WORKER !== '0',
-    workerIntervalMs: Number(env.WORKER_INTERVAL_MS ?? 5000),
-    maxAttempts: Number(env.MAX_ATTEMPTS ?? 8),
+    workerIntervalMs: numberFrom(env, 'WORKER_INTERVAL_MS', 5000, 100),
+    maxAttempts: numberFrom(env, 'MAX_ATTEMPTS', 8, 1),
     gitEnabled: env.GIT !== '0',
     insecure,
+    trustProxy: numberFrom(env, 'TRUST_PROXY', 1, 0, 10),
   }
 }
 

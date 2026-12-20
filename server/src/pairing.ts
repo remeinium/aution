@@ -81,6 +81,7 @@ export class Pairing {
   private sweep() {
     for (const [id, session] of this.sessions) if (session.expiresAt < this.now()) this.sessions.delete(id)
     for (const [id, offer] of this.offers) if (offer.expiresAt < this.now()) this.offers.delete(id)
+    for (const [ip, times] of this.starts) if (!times.some(at => at > this.now() - 3_600_000)) this.starts.delete(ip) // addresses not seen for an hour
   }
 
   private newCode(taken: (code: string) => boolean): string {

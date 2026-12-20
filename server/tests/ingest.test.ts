@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { NOTE_ID, run, tempDir, testConfig, upload, type Running } from './helpers.ts'
@@ -46,6 +46,37 @@ describe('the upload contract the recorder app relies on', () => {
     const meta = JSON.parse(await readFile(join(dir.dir, 'inbox', id, 'meta.json'), 'utf8'))
     expect(meta).toMatchObject({ durationMs: 0, marks: [12], timezone: 'UTC', source: 'record' })
     expect(Number.isNaN(new Date(meta.createdAt).getTime())).toBe(false)
+  })
+})
+
+describe('streamed uploads', () => {
+  const auth = { Authorization: 'Bearer test-ingest-token-123' }
+  const parts = async () => readdir(join(dir.dir, 'tmp', 'uploads')).catch(() => [] as string[])
+
+  it('accepts the audio before the meta and leaves no temporary file behind', async () => {
+    const id = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa'
+    const form = new FormData()
+    form.append('audio', new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4, 5, 6])], { type: 'audio/webm' }), 'a.webm')
+    form.append('meta', JSON.stringify({ id, mime: 'audio/webm', createdAt: '2026-10-30T03:42:00.000Z' }))
+    expect((await fetch(`${server.base}/v1/notes`, { method: 'POST', headers: auth, body: form })).status).toBe(201)
+    expect((await readFile(join(dir.dir, 'inbox', id, 'audio.webm'))).length).toBe(10)
+    expect(await parts()).toEqual([])
+  })
+
+  it('refuses a body that stops half way, and keeps nothing of it', async () => {
+    const id = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb'
+    const boundary = 'xBOUNDARYx'
+    const body = `--${boundary}\r\nContent-Disposition: form-data; name="meta"\r\n\r\n{"id":"${id}"}\r\n--${boundary}\r\nContent-Disposition: form-data; name="audio"; filename="a.webm"\r\nContent-Type: audio/webm\r\n\r\nPARTIAL-AUDIO` // no closing boundary
+    const response = await fetch(`${server.base}/v1/notes`, { method: 'POST', headers: { ...auth, 'content-type': `multipart/form-data; boundary=${boundary}` }, body })
+    expect(response.status).toBe(400)
+    expect(await readdir(join(dir.dir, 'inbox')).then(names => names.includes(id))).toBe(false)
+    expect(await parts()).toEqual([])
+  })
+
+  it('tells a missing audio part from a missing meta', async () => {
+    const form = new FormData()
+    form.append('meta', JSON.stringify({ id: '99999999-9999-4999-8999-999999999999' }))
+    expect((await fetch(`${server.base}/v1/notes`, { method: 'POST', headers: auth, body: form })).status).toBe(422)
   })
 })
 

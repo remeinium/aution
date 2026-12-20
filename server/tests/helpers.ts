@@ -11,6 +11,8 @@ export const NOTE_ID = '3f2b1c0e-8a41-4d7e-9b52-0c6d1e2f3a4b'
 export const TRANSCRIPT = 'Remind me to call the bank tomorrow. I also had an idea about the Trapper app. Maybe a weekly review screen.'
 // 2026-10-30 09:12 in Colombo (UTC+5:30)
 export const CREATED_AT = '2026-10-30T03:42:00.000Z'
+/** A `recent` window that always reaches back to the fixture note, however long after October 2026 the tests run. */
+export const DAYS_SINCE_NOTE = Math.ceil((Date.now() - Date.parse(CREATED_AT)) / 86_400_000) + 1
 
 export async function tempDir(): Promise<{ dir: string; clean: () => Promise<void> }> {
   const dir = await mkdtemp(join(tmpdir(), 'aution-'))
@@ -20,7 +22,7 @@ export async function tempDir(): Promise<{ dir: string; clean: () => Promise<voi
 export function testConfig(dir: string, overrides: Partial<Config> = {}): Config {
   return {
     port: 0, host: '127.0.0.1', dataDir: dir, publicUrl: '', ingestToken: INGEST, mcpToken: '', ownerPassphrase: '', googleClientId: '', googleClientSecret: '', allowedEmails: [], driveEnabled: false, tokenEncryptionKey: '', allowedOrigin: '*',
-    ownerTimezone: 'Asia/Colombo', stt: null, llm: null, workerEnabled: true, workerIntervalMs: 40, maxAttempts: 4, gitEnabled: true, insecure: false,
+    ownerTimezone: 'Asia/Colombo', stt: null, llm: null, workerEnabled: true, workerIntervalMs: 40, maxAttempts: 4, gitEnabled: true, insecure: false, trustProxy: 1,
     ...overrides,
   }
 }
@@ -77,13 +79,19 @@ async function fake(handle: (request: IncomingMessage, raw: Buffer, record: Fake
 }
 
 /** An OpenAI-compatible transcription server that returns `text` with three timed segments. */
-export function fakeStt(text = TRANSCRIPT): Promise<Fake> {
-  return fake(async (request, raw, record) => {
+export type FakeStt = Fake & { progress: { state: string; done: number; total: number }; setDelay: (ms: number) => void }
+
+export async function fakeStt(text = TRANSCRIPT): Promise<FakeStt> {
+  const progress = { state: 'running', done: 0, total: 0 }
+  let delayMs = 0
+  const base = await fake(async (request, raw, record) => {
+    if (request.method === 'GET' && (request.url ?? '').startsWith('/audio/progress/')) return { body: progress }
     const form = await new Request('http://x/', { method: 'POST', headers: { 'content-type': request.headers['content-type'] ?? '' }, body: raw }).formData()
     for (const [key, value] of form.entries()) record.fields[key] = typeof value === 'string' ? value : `file:${value.size}`
     const sentences = text.split(/(?<=[.!?])\s+/)
-    return { body: { text, language: 'english', duration: sentences.length * 3.5, segments: sentences.map((sentence, index) => ({ start: index * 3.5, end: index * 3.5 + 3, text: ` ${sentence}`, no_speech_prob: 0.01, avg_logprob: -0.2 })) } }
+    return { delayMs, body: { text, language: 'english', duration: sentences.length * 3.5, segments: sentences.map((sentence, index) => ({ start: index * 3.5, end: index * 3.5 + 3, text: ` ${sentence}`, no_speech_prob: 0.01, avg_logprob: -0.2 })) } }
   })
+  return Object.assign(base, { progress, setDelay: (ms: number) => { delayMs = ms } })
 }
 
 export const DIGEST = {

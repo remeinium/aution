@@ -7,7 +7,9 @@ import { displayTags, displayTitle } from './titles.ts'
 import type { Digest, NoteEdits, NoteMeta, Segment, TaskStatus, Transcript } from './types.ts'
 import { Mutex, errorText, formatClock, formatDuration, localParts, slugify, writeFileAtomic } from './util.ts'
 
-const exec = promisify(execFile)
+const execRaw = promisify(execFile)
+/** A hung git (a stale index.lock, a stalled disk) must not hold the vault lock, and with it every note and wiki write, forever. */
+const exec = (file: string, args: string[], options: { cwd: string }) => execRaw(file, args, { ...options, timeout: 30_000, killSignal: 'SIGKILL' })
 const yaml = (value: unknown) => JSON.stringify(value)
 
 export const SCHEMA_DOC = `# How this vault works

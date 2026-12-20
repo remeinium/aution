@@ -36,8 +36,10 @@ export function useNotes(): { notes: Note[]; ready: boolean } {
   const [, setTick] = useState(0)
   const reload = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
+  const latest = useRef(0)
   const load = useCallback(() => {
-    void listNotes().then(notes => { setAll(notes); setReady(true) }).catch(() => setReady(true))
+    const mine = ++latest.current // overlapping reads can finish out of order; only the newest may set the list
+    void listNotes().then(notes => { if (mine === latest.current) { setAll(notes); setReady(true) } }).catch(() => setReady(true))
   }, [])
 
   useEffect(() => {

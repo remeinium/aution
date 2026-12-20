@@ -33,7 +33,7 @@ export class Throttle {
   blocked(key: string): boolean {
     const cutoff = this.now() - 10 * 60_000
     const mine = (this.perKey.get(key) ?? []).filter(at => at > cutoff)
-    this.perKey.set(key, mine)
+    if (mine.length) this.perKey.set(key, mine); else this.perKey.delete(key) // an address that has stopped failing is forgotten, so the map cannot grow forever
     this.globalFailures = this.globalFailures.filter(at => at > this.now() - 60 * 60_000)
     return mine.length >= this.limits.perKey || this.globalFailures.length >= this.limits.global
   }
